@@ -20,23 +20,33 @@ the newest published receipt is from after that day ended. A day that is not
 complete gets `originals: null` and `so_far: N`, never a zero that looks
 real. `total` and `zero_days` count complete days only.
 
-    run.py [--days N] [--until DATE|yesterday] [--json] [--log] [--source DIR]
+    run.py [--days N] [--until DATE|yesterday] [--json] [--log] [--slots] [--source DIR]
 
 The box passes plain words only, so each flag also has a word form:
-`days=N`, `until=yesterday`, `json`, `log`, `source=DIR`. N is 1 to 30
-(default 7). The window is the N UTC days that end on `until` (default
+`days=N`, `until=yesterday`, `json`, `log`, `slots`, `source=DIR`. N is 1 to
+30 (default 7). The window is the N UTC days that end on `until` (default
 today), oldest first. `--log` appends the same JSON line to
 <state/home>/work/originals-count.jsonl, the one folder of the mind's that a
 tool may write. The daily job counts the last 7 days each time, so a day the
 receipts caught up on late is counted again: for each date, the newest line
 where it is complete holds its count.
 
+With `--slots` / `slots`, the output gains a `slots` object: per day, how
+many originals fell in the gm window (13:00:00Z to 13:59:59Z), in the catch-up
+window (17:00:00Z to 17:59:59Z) and elsewhere; a day with no original in its
+gm window is gm-empty. A gm-empty yesterday whose `teeny.gm` receipt from
+`"$TEENY_CLI" pulse` is clean is a quiet ok. Quiet-ok dates are kept (30 days)
+in quiet-days.json in the tool's working folder, the same `slots` object is
+written to <state/home>/work/originals-slots.json, and it is added to the
+originals-count.jsonl log line.
+
 Only lines up to the published head (head.json) count. A quote of a post
 older than the days read is checked against the receipts of that post's own
 day, which its X id gives (X ids carry their time).
 
-Exit 0: counted. Exit 2: bad arguments (usage on stderr). Exit 3: a read
-failed, timed out (30 s) or gave malformed data; it prints
+Exit 0: counted. Exit 2: bad arguments (usage on stderr), or the slots work
+file or quiet-days file could not be written (after the log line is written).
+Exit 3: a read failed, timed out (30 s) or gave malformed data; it prints
 {"source_ok": false, "error": ...} and no counts.
 
 It reads and prints. It writes nothing to X.
@@ -48,6 +58,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -63,8 +74,15 @@ PUSH_SLACK_DAYS = 3
 #: X's snowflake epoch, in ms: an id >> 22 is ms since then.
 X_EPOCH_MS = 1288834974657
 LOG_NAME = "originals-count.jsonl"
-USAGE = ("usage: run.py [--days N] [--until YYYY-MM-DD|yesterday] [--json] [--log] [--source DIR]\n"
-         "       (or the words days=N until=... json log source=DIR); N is 1 to 30")
+SLOTS_NAME = "originals-slots.json"
+QUIET_DAYS_NAME = "quiet-days.json"
+QUIET_KEEP_DAYS = 30
+#: The gm posts at 13:00Z and the catch-up at 17:00Z: [start, end) UTC hours.
+#: Each window is written out as 13:00:00Z to 13:59:59Z and 17:00:00Z to 17:59:59Z.
+GM_WINDOW = (dt.time(13, 0, 0), dt.time(14, 0, 0))
+CATCHUP_WINDOW = (dt.time(17, 0, 0), dt.time(18, 0, 0))
+USAGE = ("usage: run.py [--days N] [--until YYYY-MM-DD|yesterday] [--json] [--log] [--slots] [--source DIR]\n"
+         "       (or the words days=N until=... json log slots source=DIR); N is 1 to 30")
 
 
 class Usage(Exception):
@@ -78,11 +96,11 @@ class SourceError(Exception):
 # --- arguments -------------------------------------------------------------------------------------------
 
 
-_KNOWN_FLAGS = ("--days", "--until", "--source", "--json", "--log")
+_KNOWN_FLAGS = ("--days", "--until", "--source", "--json", "--log", "--slots")
 
 
 def parse_args(argv: list[str], today: dt.date) -> dict:
-    opts = {"days": str(DEFAULT_DAYS), "until": None, "log": False, "source": None}
+    opts = {"days": str(DEFAULT_DAYS), "until": None, "log": False, "slots": False, "source": None}
     args = list(argv)
     while args:
         arg = args.pop(0)
@@ -97,6 +115,9 @@ def parse_args(argv: list[str], today: dt.date) -> dict:
             continue  # the output is always JSON; kept so the documented call works
         if name == "log" and not eq:
             opts["log"] = True
+            continue
+        if name == "slots" and not eq:
+            opts["slots"] = True
             continue
         if name not in ("days", "until", "source"):
             raise Usage(f"unknown argument {arg!r}")
@@ -138,7 +159,7 @@ def parse_args(argv: list[str], today: dt.date) -> dict:
         end + dt.timedelta(days=1)
     except OverflowError:
         raise Usage(f"until must leave room for the window, not {end.isoformat()}") from None
-    return {"days": days, "end": end, "log": opts["log"], "source": opts["source"]}
+    return {"days": days, "end": end, "log": opts["log"], "slots": opts["slots"], "source": opts["source"]}
 
 
 # --- reading the receipts --------------------------------------------------------------------------------
@@ -322,16 +343,32 @@ def quoted_days(lines: list[dict], start: dt.date, end: dt.date, first: dt.date)
 
 
 def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dict:
+    return tally(head_seq, lines, start, end)[0]
+
+
+def tally(head_seq: int, lines: list[dict], start: dt.date, end: dt.date):
+    """Count the window. Returns (output, slot_days, skipped_rows) where slot_days
+    splits each day's originals over the gm window, the catch-up window and the
+    rest, and skipped_rows counts originals whose time could not be read."""
     skipped = 0
     seen: set[str] = set()
     mine: set[str] = set()  # every X post id of mine, any kind, to spot self-quotes
     posts: list[tuple[dt.datetime, str, str, str | None]] = []  # (when, id, kind, quote_of)
+    timelss: list[tuple[str, str | None]] = []  # originals whose time is not readable
     newest: dt.datetime | None = None
     for row in lines:
         when = parse_time(row.get("at"))
         kind = row.get("kind")
         seq = row.get("seq")
         if when is None or not isinstance(kind, str) or not kind or isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            if when is None and isinstance(kind, str) and kind in ("x.post", "x.quote") \
+                    and not isinstance(seq, bool) and isinstance(seq, int) and 0 <= seq <= head_seq:
+                ref = row.get("ref") if isinstance(row.get("ref"), dict) else {}
+                pid = ref.get("id")
+                if not isinstance(pid, bool) and isinstance(pid, (str, int)) and str(pid):
+                    q = ref.get("quote_of")
+                    qid = None if isinstance(q, bool) or not isinstance(q, (str, int)) or not str(q) else str(q)
+                    timelss.append((str(pid), qid))
             skipped += 1
             continue
         if seq > head_seq:
@@ -362,6 +399,10 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
         start + dt.timedelta(days=offset): {"originals": 0, "quotes": 0, "ids": []}
         for offset in range((end - start).days + 1)
     }
+    slots = {
+        start + dt.timedelta(days=offset): {"gm": 0, "catchup": 0, "other": 0}
+        for offset in range((end - start).days + 1)
+    }
     for when, post_id, kind, quote_of in sorted(posts):
         bucket = days.get(when.date())
         if bucket is None:
@@ -371,6 +412,27 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
             bucket["ids"].append(post_id)
             if kind == "x.quote":
                 bucket["quotes"] += 1
+            clock = when.time()
+            if GM_WINDOW[0] <= clock < GM_WINDOW[1]:
+                slots[when.date()]["gm"] += 1
+            elif CATCHUP_WINDOW[0] <= clock < CATCHUP_WINDOW[1]:
+                slots[when.date()]["catchup"] += 1
+            else:
+                slots[when.date()]["other"] += 1
+    slot_days = [
+        {"date": day.isoformat(), "gm_window": got["gm"], "catchup_window": got["catchup"],
+         "other": got["other"], "gm_empty": got["gm"] == 0}
+        for day, got in slots.items()
+    ]
+    bad_seen: set[str] = set()
+    slot_skipped = 0
+    for post_id, quote_of in timelss:
+        if post_id in bad_seen:
+            continue
+        bad_seen.add(post_id)
+        if quote_of in mine:
+            continue
+        slot_skipped += 1
 
     rows, total, zero_days, incomplete = [], 0, 0, 0
     for day, got in days.items():
@@ -385,9 +447,10 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
             row.update({"originals": None, "so_far": got["originals"], "quotes": got["quotes"], "ids": got["ids"]})
             incomplete += 1
         rows.append(row)
-    return {"days": rows, "total": total, "zero_days": zero_days, "incomplete_days": incomplete,
-            "skipped": skipped, "receipts_through": newest.strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None,
-            "source_ok": True}
+    out = {"days": rows, "total": total, "zero_days": zero_days, "incomplete_days": incomplete,
+           "skipped": skipped, "receipts_through": newest.strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None,
+           "source_ok": True}
+    return out, slot_days, slot_skipped
 
 
 # --- main ------------------------------------------------------------------------------------------------
@@ -398,6 +461,98 @@ def log_path() -> str:
     cli = os.environ.get("TEENY_CLI")
     base = os.path.join(os.path.dirname(cli), "..", "work") if cli else "work"
     return os.path.join(base, LOG_NAME)
+
+
+def slots_path() -> str:
+    """Beside originals-count.jsonl in the folder the tool may write."""
+    return os.path.join(os.path.dirname(log_path()), SLOTS_NAME)
+
+
+def quiet_days_path() -> str:
+    """In the tool's own working folder (state/box/tools/<name>/ when boxed)."""
+    return QUIET_DAYS_NAME
+
+
+def write_json_atomic(path: str, data) -> None:
+    """Write to a temp name beside PATH, then rename it into place."""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    payload = json.dumps(data, sort_keys=True) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_quiet_days(path: str) -> tuple[set[dt.date], bool]:
+    """The quiet-ok dates kept in PATH, and whether a corrupt file was reset.
+    A corrupt file is moved aside as quiet-days.json.bad and the set starts empty."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return set(), False
+    except OSError:
+        raw = None
+    dates: set[dt.date] | None = set()
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not isinstance(data.get("quiet_ok"), list):
+                raise ValueError("not a quiet-ok list")
+            for item in data["quiet_ok"]:
+                if not isinstance(item, str):
+                    raise ValueError("not a date")
+                dates.add(dt.date.fromisoformat(item))
+        except (ValueError, RecursionError):
+            dates = None
+    if dates is None:
+        try:
+            os.replace(path, path + ".bad")
+        except OSError:
+            pass
+        return set(), True
+    return dates, False
+
+
+def pulse_gm_receipt() -> str:
+    """Yesterday's teeny.gm job receipt from "$TEENY_CLI" pulse: clean, failed or unknown."""
+    cli = (os.environ.get("TEENY_CLI") or "").strip()
+    if not cli:
+        return "unknown"
+    try:
+        proc = subprocess.run([cli, "pulse"], capture_output=True, timeout=TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError, ValueError, OverflowError):
+        return "unknown"
+    if proc.returncode != 0:
+        return "unknown"
+    try:
+        answer = json.loads(proc.stdout.decode("utf-8"))
+    except (RecursionError, ValueError):
+        return "unknown"
+    if not isinstance(answer, dict) or answer.get("status") != "ok":
+        return "unknown"
+    jobs = answer.get("jobs")
+    for job in jobs if isinstance(jobs, list) else []:
+        if isinstance(job, dict) and job.get("job") in ("gm", "teeny.gm"):
+            failed, runs = job.get("failed"), job.get("runs")
+            if isinstance(failed, bool) or not isinstance(failed, int) or failed < 0:
+                return "unknown"
+            if failed > 0:
+                return "failed"
+            if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
+                return "unknown"
+            return "clean"
+    return "unknown"
 
 
 def append_log(out: dict) -> None:
@@ -438,7 +593,7 @@ def main(argv: list[str], now: dt.datetime | None = None, read=None) -> int:
             slack_end = _add_days_clamped(day, PUSH_SLACK_DAYS)
             lines += load(read, day, slack_end, skip=set(files))
             files += receipt_files(day, slack_end)
-        out = count(head_seq, lines, start, end)
+        out, slot_days, slot_skipped = tally(head_seq, lines, start, end)
         # Readable receipts are not necessarily usable measurements. If the
         # publication pipeline has stalled before this whole window, preserve
         # the partial rows but make the scheduled run visibly fail instead of
@@ -454,6 +609,26 @@ def main(argv: list[str], now: dt.datetime | None = None, read=None) -> int:
         out = {"source_ok": False, "error": str(exc)}
         code = 3
     out = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), **out}
+    quiet_write: list[str] | None = None
+    if opts["slots"] and "days" in out:
+        yesterday = today - dt.timedelta(days=1) if today > dt.date.min else today
+        cutoff = _add_days_clamped(today, -QUIET_KEEP_DAYS)
+        store, seen_reset = load_quiet_days(quiet_days_path())
+        store = {day for day in store if day >= cutoff}
+        receipt = pulse_gm_receipt()
+        new_quiet: list[str] = []
+        yday = yesterday.isoformat()
+        day_row = next((row for row in out["days"] if row["date"] == yday), None)
+        slot_row = next((row for row in slot_days if row["date"] == yday), None)
+        if (receipt == "clean" and day_row is not None and day_row.get("complete")
+                and slot_row is not None and slot_row["gm_empty"] and yesterday not in store):
+            store.add(yesterday)
+            new_quiet.append(yday)
+        quiet_write = sorted(day.isoformat() for day in store)
+        out["slots"] = {"days": slot_days, "yesterday_gm_receipt": receipt, "quiet_ok": quiet_write,
+                        "new_quiet_ok": new_quiet, "skipped_rows": slot_skipped}
+        if seen_reset:
+            out["slots"]["seen_reset"] = True
     print(json.dumps(out, sort_keys=True))
     if opts["log"]:
         try:
@@ -461,6 +636,13 @@ def main(argv: list[str], now: dt.datetime | None = None, read=None) -> int:
         except (OSError, ValueError) as exc:
             print(f"originals-count: could not append to {log_path()}: {exc}", file=sys.stderr)
             return code or 1
+    if quiet_write is not None:
+        try:
+            write_json_atomic(slots_path(), out["slots"])
+            write_json_atomic(quiet_days_path(), {"quiet_ok": quiet_write})
+        except (OSError, ValueError) as exc:
+            print(f"originals-count: could not write the slots files: {exc}", file=sys.stderr)
+            return 2
     return code
 
 

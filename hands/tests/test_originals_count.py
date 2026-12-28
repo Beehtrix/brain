@@ -9,10 +9,13 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 TOOL = REPO / "home" / "tools" / "originals-count" / "run.py"
@@ -420,11 +423,211 @@ class LogTest(Base):
 
 
 
+SLOTS_NOW = dt.datetime(2026, 12, 28, 9, 30, tzinfo=dt.timezone.utc)
+GM_WINDOW = (dt.time(13, 0, 0), dt.time(14, 0, 0))
+CATCHUP_WINDOW = (dt.time(17, 0, 0), dt.time(18, 0, 0))
+
+
+class SlotsTest(Base):
+    """The slots option (issue #4641): gm and catch-up windows, and quiet ok days."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.tmp.name) / "home"
+        (self.home / "bin").mkdir(parents=True)
+        self.tool_dir = Path(self.tmp.name) / "box" / "tools" / "originals-count"
+        self.tool_dir.mkdir(parents=True)
+        self.cli = self.home / "bin" / "teeny"
+        self.set_pulse({"status": "ok", "days": 1, "jobs": [{"job": "gm", "runs": 1, "failed": 0, "last": "ok"}]})
+        old_cli, old_cwd = os.environ.get("TEENY_CLI"), os.getcwd()
+        os.environ["TEENY_CLI"] = str(self.cli)
+        os.chdir(self.tool_dir)
+        self.addCleanup(os.chdir, old_cwd)
+        self.addCleanup(lambda: os.environ.pop("TEENY_CLI", None) if old_cli is None
+                        else os.environ.__setitem__("TEENY_CLI", old_cli))
+
+    def set_pulse(self, answer=None, exit_code=0, body=None):
+        if body is None:
+            body = "cat <<'EOF'\n" + json.dumps(answer if answer is not None else {}) + "\nEOF"
+        self.cli.write_text("#!/bin/sh\n" + body + f"\nexit {exit_code}\n", encoding="utf-8")
+        self.cli.chmod(0o755)
+
+    def quiet_fixture(self, extra=()):
+        rows = [
+            receipt(1, "2026-12-25T17:00:00Z", "x.post", id="101"),
+            receipt(2, "2026-12-26T17:00:00Z", "x.post", id="102"),
+            receipt(3, "2026-12-27T17:00:00Z", "x.post", id="103"),
+            receipt(4, "2026-12-28T08:00:00Z", "github.comment", id=9, number=1, repo="r"),
+        ] + list(extra)
+        self.diary.write("2026-12-28", rows, head=max(r["seq"] for r in rows))
+
+    def work(self):
+        return self.home / "work"
+
+    def test_windows_are_constants_in_the_tool_and_the_test(self):
+        self.assertEqual(oc.GM_WINDOW, GM_WINDOW)
+        self.assertEqual(oc.CATCHUP_WINDOW, CATCHUP_WINDOW)
+
+    def test_a_clean_receipt_and_empty_gm_window_record_a_quiet_ok(self):
+        self.quiet_fixture()
+        code, out, err = self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 0, err)
+        slots = out["slots"]
+        self.assertEqual(slots["yesterday_gm_receipt"], "clean")
+        self.assertEqual(slots["quiet_ok"], ["2026-12-27"])
+        self.assertEqual(slots["new_quiet_ok"], ["2026-12-27"])
+        self.assertEqual(slots["skipped_rows"], 0)
+        self.assertEqual([d["date"] for d in slots["days"]][0], "2026-12-21")
+        self.assertEqual(slots["days"][-1], {"date": "2026-12-27", "gm_window": 0, "catchup_window": 1,
+                                             "other": 0, "gm_empty": True})
+        self.assertEqual(json.loads((self.work() / "originals-slots.json").read_text()), slots)
+        self.assertEqual(json.loads((self.tool_dir / "quiet-days.json").read_text()),
+                         {"quiet_ok": ["2026-12-27"]})
+        logged = json.loads((self.work() / "originals-count.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(logged["slots"], slots)
+        self.assertEqual(logged["days"][-1]["originals"], 1)
+
+    def test_a_second_run_lists_the_date_as_quiet_ok_but_not_as_new(self):
+        self.quiet_fixture()
+        self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+        code, out, _ = self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["slots"]["quiet_ok"], ["2026-12-27"])
+        self.assertEqual(out["slots"]["new_quiet_ok"], [])
+        self.assertEqual(json.loads((self.tool_dir / "quiet-days.json").read_text()),
+                         {"quiet_ok": ["2026-12-27"]})
+
+    def test_a_gm_original_makes_the_day_not_gm_empty_and_records_no_quiet_ok(self):
+        self.quiet_fixture([receipt(5, "2026-12-27T13:20:00Z", "x.post", id="104")])
+        code, out, _ = self.run_tool("days=7", "until=yesterday", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 0)
+        slots = out["slots"]
+        self.assertEqual(slots["days"][-1], {"date": "2026-12-27", "gm_window": 1, "catchup_window": 1,
+                                             "other": 0, "gm_empty": False})
+        self.assertEqual(slots["quiet_ok"], [])
+        self.assertEqual(slots["new_quiet_ok"], [])
+        self.assertEqual(json.loads((self.tool_dir / "quiet-days.json").read_text()), {"quiet_ok": []})
+
+    def test_pulse_failure_timeout_or_no_gm_entry_is_unknown(self):
+        cases = [
+            ("exit code", {"answer": {"status": "ok", "jobs": [{"job": "gm", "runs": 2, "failed": 0}]}, "exit_code": 1}),
+            ("not json", {"body": "echo not json"}),
+            ("no gm entry", {"answer": {"status": "ok", "days": 1, "jobs": [{"job": "dream", "runs": 1, "failed": 0}]}}),
+            ("refused", {"answer": {"status": "refused", "error": "no"}}),
+            ("failed job", {"answer": {"status": "ok", "days": 1, "jobs": [{"job": "gm", "runs": 2, "failed": 1}]}}),
+        ]
+        for name, setup in cases:
+            with self.subTest(name=name):
+                self.quiet_fixture()
+                self.set_pulse(**setup)
+                code, out, _ = self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+                self.assertEqual(code, 0)
+                slots = out["slots"]
+                if name == "failed job":
+                    self.assertEqual(slots["yesterday_gm_receipt"], "failed")
+                else:
+                    self.assertEqual(slots["yesterday_gm_receipt"], "unknown")
+                self.assertEqual(slots["new_quiet_ok"], [])
+                self.assertEqual(slots["quiet_ok"], [])
+                self.assertEqual(out["days"][-1]["originals"], 1)
+                self.assertTrue((self.work() / "originals-count.jsonl").exists())
+                (self.tool_dir / "quiet-days.json").unlink(missing_ok=True)
+        self.quiet_fixture()
+        self.set_pulse(body="sleep 5")
+        with mock.patch.object(oc, "TIMEOUT", 0.2):
+            code, out, _ = self.run_tool("days=7", "until=yesterday", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["slots"]["yesterday_gm_receipt"], "unknown")
+        self.assertEqual(out["slots"]["new_quiet_ok"], [])
+
+    def test_an_original_with_no_readable_time_is_counted_in_skipped_rows_only(self):
+        self.quiet_fixture([receipt(5, "not-a-time", "x.post", id="105")])
+        code, out, _ = self.run_tool("days=7", "until=yesterday", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["skipped"], 1)
+        self.assertEqual(out["slots"]["skipped_rows"], 1)
+        self.assertEqual(out["days"][-1]["originals"], 1)
+        self.assertEqual(out["slots"]["days"][-1]["catchup_window"], 1)
+        self.assertEqual(out["slots"]["days"][-1]["gm_window"], 0)
+
+    def test_a_corrupt_quiet_days_file_is_moved_aside_and_seen_reset_is_reported(self):
+        self.quiet_fixture()
+        bad = self.tool_dir / "quiet-days.json"
+        bad.write_text("{not json", encoding="utf-8")
+        code, out, _ = self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 0)
+        slots = out["slots"]
+        self.assertIs(slots["seen_reset"], True)
+        self.assertEqual(slots["quiet_ok"], ["2026-12-27"])
+        self.assertEqual(slots["new_quiet_ok"], ["2026-12-27"])
+        self.assertEqual((self.tool_dir / "quiet-days.json.bad").read_text(encoding="utf-8"), "{not json")
+        self.assertEqual(json.loads(bad.read_text(encoding="utf-8")), {"quiet_ok": ["2026-12-27"]})
+
+    def test_without_slots_the_output_log_and_files_are_unchanged(self):
+        self.quiet_fixture()
+        code, out, _ = self.run_tool("days=7", "until=yesterday", "log", now=SLOTS_NOW)
+        self.assertEqual(code, 0)
+        self.assertNotIn("slots", out)
+        self.assertEqual(set(out), {"at", "days", "total", "zero_days", "incomplete_days", "skipped",
+                                    "receipts_through", "source_ok", "coverage_ok"})
+        self.assertFalse((self.work() / "originals-slots.json").exists())
+        self.assertFalse((self.tool_dir / "quiet-days.json").exists())
+        logged = json.loads((self.work() / "originals-count.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(logged, out)
+
+    def test_two_runs_at_once_write_whole_files_and_list_a_date_once(self):
+        today = dt.datetime.now(dt.timezone.utc).date()
+        yesterday = today - dt.timedelta(days=1)
+        rows = [receipt(i + 1, f"{(today - dt.timedelta(days=3 - i)).isoformat()}T17:00:00Z", "x.post", id=str(500 + i))
+                for i in range(3)]
+        rows.append(receipt(4, f"{today.isoformat()}T00:30:00Z", "github.comment", id=9, number=1, repo="r"))
+        self.diary.write(today.isoformat(), rows, head=4)
+        args = [sys.executable, "-I", str(TOOL), "days=7", "until=yesterday",
+                "source=" + str(self.diary.root), "log", "slots"]
+        env = {"TEENY_CLI": str(self.cli), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.tool_dir)}
+        procs = [subprocess.Popen(args, cwd=self.tool_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                 for _ in range(2)]
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err.decode("utf-8", errors="replace"))
+            self.assertIn("slots", json.loads(out.decode("utf-8")))
+        self.assertEqual(json.loads((self.tool_dir / "quiet-days.json").read_text()),
+                         {"quiet_ok": [yesterday.isoformat()]})
+        slots = json.loads((self.work() / "originals-slots.json").read_text())
+        self.assertEqual(slots["quiet_ok"], [yesterday.isoformat()])
+        lines = (self.work() / "originals-count.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertEqual(json.loads(line)["slots"]["quiet_ok"], [yesterday.isoformat()])
+        leftovers = list(self.tool_dir.glob("*.tmp")) + list((self.work()).glob("*.tmp"))
+        self.assertEqual(leftovers, [])
+
+    def test_an_unwritable_slots_file_exits_2_after_the_log_line(self):
+        self.quiet_fixture()
+        blocked = self.work() / "originals-slots.json"
+        blocked.mkdir(parents=True)
+        (blocked / "keep").write_text("x", encoding="utf-8")
+        code, out, err = self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 2)
+        self.assertIn("could not write the slots files", err)
+        self.assertEqual(len((self.work() / "originals-count.jsonl").read_text().splitlines()), 1)
+        self.assertNotIn("slots", (self.tool_dir / "quiet-days.json").read_text() if (self.tool_dir / "quiet-days.json").exists() else "")
+
+    def test_an_unwritable_quiet_days_file_exits_2_after_the_log_line(self):
+        self.quiet_fixture()
+        self.tool_dir.chmod(0o500)
+        self.addCleanup(self.tool_dir.chmod, 0o700)
+        code, out, err = self.run_tool("days=7", "until=yesterday", "log", "slots", now=SLOTS_NOW)
+        self.assertEqual(code, 2)
+        self.assertIn("could not write the slots files", err)
+        self.assertEqual(len((self.work() / "originals-count.jsonl").read_text().splitlines()), 1)
+
+
 class CronTest(unittest.TestCase):
     def test_cron_job_runs_the_tool_after_the_morning_receipts(self):
         jobs = tomllib.loads((REPO / "brain" / "cron.toml").read_text())["jobs"]
         job = jobs["originals-count"]
-        self.assertEqual(job["command"], "bin/box originals-count days=7 until=yesterday log")
+        self.assertEqual(job["command"], "bin/box originals-count days=7 until=yesterday log slots")
         self.assertEqual(job.get("tz"), "UTC")
         self.assertEqual(job["schedule"], "30 9 * * *")
 

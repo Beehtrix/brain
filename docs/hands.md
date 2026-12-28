@@ -1641,9 +1641,30 @@ Only receipts up to the published `head.json` count. A quote whose target is
 older than the 14 days read before the window is checked by reading the
 receipts of the target's own day, which its X id gives.
 
+With `slots` (or `--slots`), the output also has a `slots` object. It splits
+each day's originals into the gm window (13:00:00Z to 13:59:59Z), the catch-up
+window (17:00:00Z to 17:59:59Z) and the rest, and sets `gm_empty` when no
+original landed in that day's gm window. The gm receipt for yesterday comes
+from `"$TEENY_CLI" pulse`, from its `teeny.gm` job: `clean` with at least one
+run and no failures, `failed` when it shows failures, `unknown` when pulse
+fails, times out or has no `teeny.gm` entry. Yesterday is a quiet ok when it
+is gm-empty and its gm receipt is clean and its receipts are complete. Quiet
+ok dates are kept for 30 days in `quiet-days.json` in the tool's working
+folder (`state/box/tools/originals-count/` boxed), never listed twice; a
+corrupt file is moved aside as `quiet-days.json.bad`, the set starts empty and
+`seen_reset: true` is reported. `quiet_ok` lists the kept dates and
+`new_quiet_ok` only the dates added by this run. An original with no readable
+time is left out of the windows only and counted in `skipped_rows`, and
+`skipped` still counts it as before. The same `slots` object is written to
+`state/home/work/originals-slots.json` and added to the
+`originals-count.jsonl` log line. Each file is written to a temp name and
+renamed into place, so two runs at once cannot half-write a file. If the work
+file or `quiet-days.json` cannot be written, the tool exits 2 after it writes
+the log line. Without `slots`, the output and log line are unchanged.
+
 The `originals-count` job in `brain/cron.toml` runs it at 09:30 UTC, after
 the morning receipts push, as `bin/box originals-count days=7 until=yesterday
-log`. `log` appends one line to `state/home/work/originals-count.jsonl`. Each
+log slots`. `log` appends one line to `state/home/work/originals-count.jsonl`. Each
 day is counted again for a week, so a day the receipts caught up on late still
 gets its count: for each date, the newest line where it is `complete` holds
 the count.
